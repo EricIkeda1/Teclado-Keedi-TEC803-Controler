@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 TITULO = "TEC803 RGB Studio"
-VERSAO = "3.1.0"
+VERSAO = "3.2.0"
 
 VID, PID = 0x1A2C, 0x95FF
 PAGINA, USO = 0xFF01, 0x0001
@@ -107,6 +107,7 @@ class Config:
         self.arquivo = Path(arquivo)
         self.aviso = None
         self.auto = self.rodizio = True
+        self.direto = True    # envia ao clicar, sem o botão "Enviar"
         self.minutos = MINUTOS[0]
         self.perfis = {PADRAO: Perfil()}
         self.ligacoes = {p: Ligacao(n) for p, n in PALPITES.items()}
@@ -129,6 +130,7 @@ class Config:
                       for nome, valores in dados["perfis"].items()}
             auto = bool(dados["auto"])
             rodizio = bool(dados.get("rodizio", True))
+            direto = bool(dados.get("direto", True))
             minutos = dados.get("minutos", MINUTOS[0])
             if minutos not in MINUTOS:
                 raise ValueError("intervalo do rodízio inválido")
@@ -144,11 +146,13 @@ class Config:
                 self.aviso = "Não consegui ler o arquivo de perfis."
             return
         self.auto, self.rodizio, self.minutos = auto, rodizio, int(minutos)
+        self.direto = direto
         self.ligacoes.update(ligacoes)
         self.perfis = {PADRAO: Perfil(), **perfis}
 
     def salvar(self):
         dados = {"auto": self.auto, "rodizio": self.rodizio,
+                 "direto": self.direto,
                  "minutos": self.minutos,
                  "perfis": {n: asdict(p) for n, p in self.perfis.items()},
                  "ligacoes": {p: asdict(v) for p, v in self.ligacoes.items()}}
@@ -396,6 +400,7 @@ class Estudio:
                 "atual": asdict(self._perfil_atual()),
                 "enviado": self.motor.atual is not None,
                 "auto": c.auto, "rodizio": c.rodizio, "minutos": c.minutos,
+                "direto": c.direto,
                 "opcoes_minutos": MINUTOS,
                 "testando": self.testando is not None,
                 "perfis": {n: asdict(p) for n, p in c.perfis.items()},
@@ -415,7 +420,8 @@ class Estudio:
         except OSError as erro:
             self.config.aviso = f"Não consegui salvar os perfis: {erro}"
 
-    def enviar(self, nome, perfil):
+    def enviar(self, nome, perfil, de_novo=False):
+        """Salva e aplica o perfil. de_novo repete mesmo sem mudança."""
         with self._trava:
             if nome not in self.config.perfis:
                 raise ValueError("esse perfil não existe mais")
@@ -424,6 +430,8 @@ class Estudio:
             self.config.perfis[nome] = perfil
             self.ativo, self.testando = nome, None
             self.rodizio.mostrar(perfil.previa)
+            if de_novo:
+                self.motor.atual = None
             self._salvar()
 
     def testar(self, luz):
@@ -474,7 +482,7 @@ class Estudio:
                 raise ValueError("intervalo inválido")
             if campos.get("rodizio") and not self.config.rodizio:
                 self.rodizio.mostrar(self.config.perfis[self.ativo].previa)
-            for campo in ("auto", "rodizio", "minutos"):
+            for campo in ("auto", "rodizio", "minutos", "direto"):
                 if campo in campos:
                     setattr(self.config, campo, campos[campo])
             self._salvar()

@@ -4,9 +4,9 @@ Janela do TEC803 RGB Studio, em tkinter.
 Autor: Eric Yuji Ikeda
 Copyright (c) 2026 Eric Yuji Ikeda
 
-Clicar num efeito muda só o teclado da tela. Ele vai para o teclado de verdade
-pelo botão "Enviar ao teclado". Se os dois ficarem diferentes, "Ajustar" deixa
-o usuário procurar o efeito igual com as setas.
+Clicar num efeito muda o teclado da tela e já envia ao teclado de verdade. Com
+o envio direto desligado, só o botão "Enviar ao teclado" envia. Se os dois
+ficarem diferentes, "Ajustar" deixa o usuário procurar o efeito igual.
 
 As medidas são as do desenho original, de 1672 por 941 pontos.
 """
@@ -42,6 +42,7 @@ FATOR_TEMPO = (.35, .65, 1, 1.6, 2.4)
 CARTOES = ("onda", "respiracao", "ciclo", "fixo", "reativo", "ripple",
            "meteoro", "estrelas", "chuva")
 AMOSTRAS = (0, 32, 57, 130, 186, 228, 281)
+ESPERA_ENVIO = 350      # ms parado antes de enviar o que mudou
 LARGURA_MAXIMA = 1500  # acima disso o teclado é desenhado menor e ampliado
 QUADRO_LENTO = .070    # segundos; acima disso, diminui a resolução
 
@@ -514,7 +515,7 @@ class Janela(tk.Tk):
         self.matiz, self.cor_propria = 281, False
         self.ajuste = None            # número do efeito sendo comparado
         self.fila = []                # prévias que faltam conferir
-        self._enviado, self._apagar = 0.0, None
+        self._enviado, self._apagar, self._agendado = 0.0, None, None
         self._carregar_perfil(self.estado["ativo"])
 
         px = self.kit.px
@@ -534,7 +535,7 @@ class Janela(tk.Tk):
         self._montar_centro()
         self._montar_direita()
         self.palco = Palco(self)
-        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.protocol("WM_DELETE_WINDOW", self._fechar)
         self.bind("<Escape>", lambda _: self._tela_cheia(False))
         self.bind_all("<KeyPress>", self.palco.tecla_real, add=True)
 
@@ -707,7 +708,8 @@ class Janela(tk.Tk):
         self.acoes = Painel(self.direita, self.kit, 18, 19)
         quadro = self.acoes.dentro
         self.enviar = Botao(quadro, self.kit, "Enviar ao teclado",
-                            self._enviar, "principal", "enviar", altura=58,
+                            lambda: self._enviar(True), "principal",
+                            "enviar", altura=58,
                             tamanho=20)
         self.enviar.pack(fill="x")
         Botao(quadro, self.kit, "Pré-visualização",
@@ -740,9 +742,31 @@ class Janela(tk.Tk):
             "velocidade": atual.velocidade, **campos})
         self.alterado = (self.perfil != self.estado["ativo"]
                          or self.rascunho != Perfil(**self.estado["atual"]))
+        self._cancelar_envio()
         if self.alterado:
             self._perguntar(False)
+            if self._pode_enviar_direto():
+                self._agendado = self.after(ESPERA_ENVIO, self._despachar)
         self.atualizar()
+
+    def _pode_enviar_direto(self):
+        return (self.estado["direto"] and self.ajuste is None
+                and self.estado["ligacoes"][self.rascunho.previa]["existe"])
+
+    def _cancelar_envio(self):
+        if self._agendado:
+            self.after_cancel(self._agendado)
+            self._agendado = None
+
+    def _despachar(self):
+        """Envia agora o que estava esperando o usuário parar de mexer."""
+        if self._agendado:
+            self._cancelar_envio()
+            self._enviar()
+
+    def _fechar(self):
+        self._despachar()
+        self.destroy()
 
     def tentar(self, acao, *dados, **campos):
         """Executa uma ação e mostra o erro, se houver. Diz se deu certo."""
@@ -765,11 +789,15 @@ class Janela(tk.Tk):
     def nome_do_perfil(nome):
         return "Padrão (todo o resto)" if nome == PADRAO else nome
 
-    def _enviar(self):
-        if not self.tentar(self.estudio.enviar, self.perfil, self.rascunho):
+    def _enviar(self, de_novo=False):
+        self._cancelar_envio()
+        if not self.tentar(self.estudio.enviar, self.perfil, self.rascunho,
+                           de_novo):
             return
         self.alterado, self._enviado = False, time.monotonic()
-        self.dizer(f"Enviado e salvo em {self.nome_do_perfil(self.perfil)}.")
+        nome = PREVIAS[self.rascunho.previa][0]
+        self.dizer(f"{nome} enviado ao teclado." if self.estado["conectado"]
+                   else f"{nome} salvo. Vai quando o teclado conectar.")
         ligacao = self.estado["ligacoes"][self.rascunho.previa]
         self._perguntar(not ligacao["conferida"])
         self.atualizar()
@@ -837,8 +865,9 @@ class Janela(tk.Tk):
             bg=fundo, image=self.kit.icone("escudo", 23, cor))
         existe = estado["ligacoes"][self.rascunho.previa]["existe"]
         self.enviar.ajustar(habilitado=conectado and existe,
-                            texto="Enviar ao teclado" if existe
-                            else "Só na prévia")
+                            texto="Só na prévia" if not existe
+                            else "Enviar de novo" if estado["direto"]
+                            else "Enviar ao teclado")
         for pagina, item in self.itens.items():
             item.ajustar(ativo=pagina == self.pagina)
         primeiros = list(CARTOES)
@@ -913,6 +942,7 @@ class Janela(tk.Tk):
             parte.grid_remove() if ligar else parte.grid()
 
     def mostrar_pagina(self, pagina):
+        self._despachar()
         if self.ajuste is not None:
             self._sair_do_ajuste()
         self.pagina, self._desenhada = pagina, None
@@ -954,7 +984,7 @@ class Janela(tk.Tk):
         """Recria a página quando os dados dela mudam."""
         e = self.estado
         dados = {"perfis": [list(e["perfis"]), self.perfil, e["auto"]],
-                 "config": [e["auto"], e["rodizio"], e["minutos"],
+                 "config": [e["auto"], e["rodizio"], e["minutos"], e["direto"],
                             sum(v["conferida"] for v in
                                 e["ligacoes"].values())]}.get(self.pagina)
         if self._desenhada != (self.pagina, dados):
@@ -1076,6 +1106,7 @@ class Janela(tk.Tk):
         self._ajustar(self.fila.pop(0))
 
     def _ajustar(self, previa):
+        self._despachar()
         px = self.kit.px
         self._perguntar(False)
         self.acoes.pack_forget()
@@ -1150,9 +1181,8 @@ class Janela(tk.Tk):
 
     def _pagina_perfis(self, quadro):
         px = self.kit.px
-        self.nota(quadro, "Escolha um perfil, um efeito abaixo e clique em "
-                  "Enviar. Ele vale quando aquele programa estiver na "
-                  "frente.").pack(fill="x", pady=(0, px(12)))
+        self.nota(quadro, "Escolha um perfil e depois um efeito abaixo. Ele "
+                  "vale quando aquele programa estiver na frente.").pack(fill="x", pady=(0, px(12)))
         for nome in self.estado["perfis"]:
             botao = Botao(quadro, self.kit, self.nome_do_perfil(nome),
                           lambda n=nome: self._abrir_perfil(n), altura=43,
@@ -1179,7 +1209,7 @@ class Janela(tk.Tk):
             nome = programas[escolha.current()][0]
             if self.tentar(self.estudio.adicionar, nome):
                 self._abrir_perfil(nome.lower())
-                self.dizer("Perfil criado. Escolha o efeito e envie.")
+                self.dizer("Perfil criado. Agora escolha o efeito.")
 
         botao = Botao(quadro, self.kit, "Adicionar este programa", adicionar)
         botao.habilitado = bool(programas)
@@ -1193,6 +1223,7 @@ class Janela(tk.Tk):
             self._abrir_perfil(PADRAO)
 
     def _abrir_perfil(self, nome):
+        self._despachar()
         self._carregar_perfil(nome)
         self.alterado = nome != self.estado["ativo"]
         self.atualizar()
@@ -1233,6 +1264,10 @@ class Janela(tk.Tk):
             if self.tentar(self.estudio.opcoes, **campos):
                 self.atualizar()
 
+        Marcador(quadro, self.kit, "Enviar ao clicar no efeito",
+                 estado["direto"], lambda v: salvar(direto=v)).pack(fill="x")
+        self.nota(quadro, "Desligado, mostra só na tela até você apertar "
+                  "Enviar ao teclado.").pack(fill="x", pady=(px(4), px(24)))
         Marcador(quadro, self.kit, "Trocar de efeito sozinho",
                  estado["rodizio"],
                  lambda v: salvar(rodizio=v)).pack(fill="x")
@@ -1452,7 +1487,8 @@ class Palco:
         else:
             self._foto = ImageTk.PhotoImage(imagem, master=self.tela)
             self.tela.itemconfigure(self._imagem, image=self._foto)
-        ver = (janela.alterado and janela.ajuste is None
+        ver = (janela.alterado and not janela._agendado
+               and janela.ajuste is None
                and not self.testando)
         for item in self._faixa:
             self.tela.coords(item, largura / 2, self.kit.px(24))
