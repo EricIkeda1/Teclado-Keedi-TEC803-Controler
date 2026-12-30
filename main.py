@@ -5,22 +5,21 @@ Autor: Eric Yuji Ikeda
 Copyright (c) 2026 Eric Yuji Ikeda
 
     python3.12 -m pip install hidapi
-    python3.12 app_tec803.py
-    python3.12 app_tec803.py --minimizado
+    python3.12 main.py
+    python3.12 main.py --minimizado
 
-Cada perfil guarda efeito, brilho, velocidade e cor. Com a troca automática
+Cada perfil guarda efeito, brilho e velocidade. Com a troca automática
 ligada, o perfil muda conforme o programa em primeiro plano. Os perfis ficam
 em perfis_tec803.json, na mesma pasta deste arquivo.
 
 Com o rodízio ligado, o efeito muda sozinho a cada 5 minutos (ou mais) e vale
-para todos os perfis, que continuam definindo brilho, velocidade e cor.
+para todos os perfis, que continuam definindo brilho e velocidade.
 
 Use "Identificar efeitos" para dar nome a cada efeito e esconder os que não
 acendem.
 
 Comando usado (feature report 7, canal FF01):
-    07 FF FF <efeito> <brilho> <cor * 16 + velocidade> 00 00
-O campo de cor é experimental, ainda não confirmado no TEC803.
+    07 FF FF <efeito> <brilho> <velocidade> 00 00
 
 SEGURANÇA
   * Só o comando de iluminação (FF FF) é enviado. Outros prefixos desse canal
@@ -51,7 +50,7 @@ SUGESTOES = [
     "Fogo", "Serpente",
 ]
 NOME_MAX = 18
-BRILHO_MAX, VELOCIDADE_MAX, COR_MAX = 5, 4, 7
+BRILHO_MAX, VELOCIDADE_MAX = 5, 4
 
 INTERVALO_ENVIO = 1.0   # mínimo entre dois comandos, em segundos
 ESPERA_ERRO = 5.0       # antes de tentar de novo sem teclado
@@ -72,11 +71,10 @@ class Luz:
     efeito: int = 4
     brilho: int = BRILHO_MAX
     velocidade: int = 2
-    cor: int = 0
 
     def __post_init__(self):
         limites = {"efeito": len(EFEITOS) - 1, "brilho": BRILHO_MAX,
-                   "velocidade": VELOCIDADE_MAX, "cor": COR_MAX}
+                   "velocidade": VELOCIDADE_MAX}
         for campo, maximo in limites.items():
             valor = getattr(self, campo)
             if type(valor) is not int or not 0 <= valor <= maximo:
@@ -84,7 +82,7 @@ class Luz:
 
     def comando(self):
         return [0x07, 0xFF, 0xFF, self.efeito, self.brilho,
-                (self.cor << 4) | self.velocidade, 0x00, 0x00]
+                self.velocidade, 0x00, 0x00]
 
 
 class Config:
@@ -101,8 +99,10 @@ class Config:
     def _carregar(self):
         try:
             dados = json.loads(self.arquivo.read_text(encoding="utf-8"))
-            perfis = {nome.lower(): Luz(**valores)
-                      for nome, valores in dados["perfis"].items()}
+            perfis = {}
+            for nome, valores in dados["perfis"].items():
+                valores.pop("cor", None)  # campo de versões antigas
+                perfis[nome.lower()] = Luz(**valores)
             auto = bool(dados["auto"])
             nomes = dados.get("nomes", EFEITOS)
             rodizio = bool(dados.get("rodizio", True))
@@ -399,7 +399,6 @@ class Janela(tk.Tk):
         self.brilho = self._escala(direita, 2, "Brilho", BRILHO_MAX)
         self.velocidade = self._escala(direita, 3, "Velocidade",
                                        VELOCIDADE_MAX)
-        self.cor = self._escala(direita, 4, "Cor (experimental)", COR_MAX)
 
         self.auto = tk.BooleanVar(value=self.config_app.auto)
         tk.Checkbutton(
@@ -468,7 +467,6 @@ class Janela(tk.Tk):
         self._preenchendo = True
         self.brilho.set(luz.brilho)
         self.velocidade.set(luz.velocidade)
-        self.cor.set(luz.cor)
         self.update_idletasks()  # os avisos das escalas chegam aqui
         self._preenchendo = False
         self._pintar(self.rodizio.efeito if self.config_app.rodizio
@@ -512,8 +510,7 @@ class Janela(tk.Tk):
             return
         antiga = self.config_app.perfis[self.selecionado]
         luz = Luz(antiga.efeito if efeito is None else efeito,
-                  int(self.brilho.get()), int(self.velocidade.get()),
-                  int(self.cor.get()))
+                  int(self.brilho.get()), int(self.velocidade.get()))
         if efeito is None and luz == antiga:
             return  # aviso atrasado da escala, nada mudou
         if luz != antiga:
