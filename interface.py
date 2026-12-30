@@ -23,9 +23,10 @@ from tkinter import font as tkfont
 
 from PIL import Image, ImageDraw, ImageTk
 
-from desenho import POR_CODIGO, PREVIAS, TECLAS, DesenhoTeclado
+from modelo3d import criar_teclado
 from motor import (BRILHO_MAX, PADRAO, TITULO, TOTAL_EFEITOS, VELOCIDADE_MAX,
                    Luz, Perfil)
+from teclas import POR_CODIGO, PREVIAS, TECLAS
 
 LARGURA, ALTURA = 1672, 941
 
@@ -41,7 +42,8 @@ FATOR_TEMPO = (.35, .65, 1, 1.6, 2.4)
 CARTOES = ("onda", "respiracao", "ciclo", "fixo", "reativo", "ripple",
            "meteoro", "estrelas", "chuva")
 AMOSTRAS = (0, 32, 57, 130, 186, 228, 281)
-LARGURA_MAXIMA = 1300  # acima disso o teclado é desenhado menor e ampliado
+LARGURA_MAXIMA = 1500  # acima disso o teclado é desenhado menor e ampliado
+QUADRO_LENTO = .070    # segundos; acima disso, diminui a resolução
 
 
 # --------------------------------------------------------------- ícones
@@ -1020,8 +1022,9 @@ class Janela(tk.Tk):
         sinal.place(relx=.5, rely=.5, anchor="center")
         for parte in (mais, sinal):
             parte.bind("<Button-1>", lambda _: self._outra_cor())
-        self.nota(quadro, "O teclado de verdade usa as cores dele: ainda não "
-                  "achamos um comando de cor para o TEC803.").pack(fill="x")
+        self.nota(quadro, "Automática mostra as cores reais do TEC803: uma "
+                  "para cada fileira. Outra cor aparece só na tela.").pack(
+                      fill="x")
 
     def _abrir_lista(self):
         menu = tk.Menu(self, tearoff=0, bg=CAMPO, fg=TEXTO, bd=0,
@@ -1298,8 +1301,9 @@ class Palco:
                39: "Direita", 40: "Baixo", 44: "PrtSc", 45: "Ins", 46: "Del",
                91: "Win", 93: "Menu", 106: "N*", 107: "N+", 109: "N-",
                110: "N,", 111: "N/", 144: "Num", 145: "ScrLk", 186: "Ç",
-               187: "=", 188: ",", 189: "-", 190: ".", 191: "/", 192: "'",
-               193: "/", 194: "N,", 219: "´", 220: "]", 221: "[", 222: "~",
+               187: "=", 188: ",", 189: "-", 190: ".", 191: ";", 192: "'",
+               193: "/", 194: "N.", 219: "´", 220: "]", 221: "[", 222: "~",
+               226: "\\",
                **{96 + n: f"N{n}" for n in range(10)},
                **{48 + n: str(n) for n in range(10)},
                **{65 + n: chr(65 + n) for n in range(26)},
@@ -1308,11 +1312,12 @@ class Palco:
     def __init__(self, janela):
         self.janela, self.tela, self.kit = janela, janela.tela, janela.kit
         cor = tuple(int(COR_FUNDO[i:i + 2], 16) for i in (1, 3, 5))
-        self.desenho = DesenhoTeclado(cor)
+        self.desenho = criar_teclado(cor)
         self.tempo, self._antes, self._proximo = 0.0, time.monotonic(), 0.0
         self.toques, self._arraste, self._foto = [], None, None
         self.testando, self.apertadas = False, set()
         self._montar, self._rapido, self._escala = True, False, 1.0
+        self._limite, self._media = 1.0, 0.0
         self.quadros = 0
         px = self.kit.px
         self._imagem = self.tela.create_image(0, 0, anchor="nw")
@@ -1364,7 +1369,7 @@ class Palco:
         dx, dy = evento.x - x, evento.y - y
         if moveu or math.hypot(dx, dy) > 4:
             self._arraste[4] = True
-            self.desenho.girar(giro - dx * .1, queda + dy * .12)
+            self.desenho.girar(giro - dx * .25, queda - dy * .2)
             self._pedir_vista(rapido=True)
 
     def _soltou(self, evento):
@@ -1413,6 +1418,10 @@ class Palco:
                 largura, altura) > 40:
             self._desenhar(passo, largura, altura)
         gasto = (time.monotonic() - comeco) * 1000
+        self._media += (gasto / 1000 - self._media) * .1
+        if self._media > QUADRO_LENTO and self._limite > .8:
+            self._limite, self._media = self._limite - .12, 0.0
+            self._pedir_vista()
         self.tela.after(max(5, round(33 - gasto)), self._quadro)
 
     def _desenhar(self, passo, largura, altura):
@@ -1423,7 +1432,7 @@ class Palco:
                 and self.tempo > self._proximo):
             self.toques.append((random.choice(TECLAS), self.tempo))
             self._proximo = self.tempo + .45
-        self._escala = min(1.0, LARGURA_MAXIMA / largura)
+        self._escala = min(self._limite, LARGURA_MAXIMA / largura)
         menor = (round(largura * self._escala), round(altura * self._escala))
         if self._montar:
             self.desenho.montar(*menor, self._rapido)

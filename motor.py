@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 TITULO = "TEC803 RGB Studio"
-VERSAO = "3.0.0"
+VERSAO = "3.1.0"
 
 VID, PID = 0x1A2C, 0x95FF
 PAGINA, USO = 0xFF01, 0x0001

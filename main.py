@@ -11,8 +11,8 @@ Copyright (c) 2026 Eric Yuji Ikeda
 main.py       abre o programa
 motor.py      conversa com o teclado (USB 1A2C:95FF) e guarda os perfis
 interface.py  janela, em tkinter
-desenho.py    teclado da tela e prévia dos efeitos
-imagens/      desenho do teclado
+teclas.py     posição das teclas e prévia dos efeitos
+modelo3d.py   modelo 3D do teclado
 
 Os perfis ficam em perfis_tec803.json, na mesma pasta. Fechar a janela encerra
 as trocas automáticas.
@@ -34,10 +34,11 @@ def main():
         sys.exit("Este painel funciona só no Windows.")
     try:
         import hid  # noqa: F401
+        import moderngl  # noqa: F401
         from PIL import ImageTk  # noqa: F401
     except ImportError:
         avisar("Falta uma biblioteca. No terminal, rode:\n\n"
-               "python3.12 -m pip install hidapi pillow")
+               "python3.12 -m pip install hidapi pillow moderngl")
         return
     from interface import Janela
     try:
