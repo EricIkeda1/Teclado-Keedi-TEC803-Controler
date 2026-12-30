@@ -1,0 +1,42 @@
+Sistema: win32
+
+Dispositivo: VID 1A2C  PID 95FF
+Nome USB:    USB Gaming Keyboard 
+Fabricante:  China Resource Semico
+
+Interface 1
+  pagina 0001  uso 0006
+  descritor: 05010906a101850605071968299f15002501750195388102c0
+
+Interface 1
+  pagina 0001  uso 0006
+  descritor: 05010906a1018504050719e029e7150025017501950881001900292f15002501750195308102c0
+
+Interface 1
+  pagina 000C  uso 0001
+  descritor: 050c0901a101850119002a80031500268003751095018100c0
+
+Interface 1
+  pagina 0001  uso 0080
+  descritor: 05010980a10185021981298315002501750195038102750595018103c0
+
+Interface 1
+  pagina FF00  uso 0001
+  descritor: 0600ff0901a101850319f129f815002501750195088102c0
+
+Interface 1
+  pagina 0001  uso 0006
+  descritor: 05010906a101850505071930296715002501750195388102c0
+
+Interface 1
+  pagina FF01  uso 0001
+  feature pagina FF01  report 07  7 bytes
+  output  pagina FF01  report 07  7 bytes
+  descritor: 0601ff0901a10185070904150026ff007508950791020903150026ff0075089507b102c0
+
+Interface 0
+  pagina 0001  uso 0006
+  output  pagina 0001  report 00  1 bytes
+  descritor: 05010906a101050719e029e715002501750195088102750895018103190029ff150026ff0075089506810005081901290515002501750195059102750395019103c0
+
+CONCLUSAO: existe um canal de configuracao. Pode ser o das luzes, mas isso ainda precisa ser confirmado.

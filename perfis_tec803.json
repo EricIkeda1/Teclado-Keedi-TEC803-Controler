@@ -1,0 +1,41 @@
+{
+  "auto": true,
+  "rodizio": true,
+  "minutos": 5,
+  "nomes": [
+    "Serpente",
+    "Serpente 2",
+    "Serpente 3",
+    "Respiração 2",
+    "Respiração 3",
+    "Chuva",
+    "Chuva 2",
+    "Chuva 3",
+    "Chuva 4",
+    "Chuva 5",
+    "Fogo",
+    "Fogo 2",
+    "Serpente 4",
+    "Fixo",
+    "Fixo 2",
+    "Serpente 5",
+    "Estrelas",
+    "Rotação",
+    "Diagonal",
+    "Senoide"
+  ],
+  "perfis": {
+    "padrao": {
+      "efeito": 0,
+      "brilho": 3,
+      "velocidade": 2,
+      "cor": 1
+    },
+    "code.exe": {
+      "efeito": 14,
+      "brilho": 3,
+      "velocidade": 2,
+      "cor": 1
+    }
+  }
+}
