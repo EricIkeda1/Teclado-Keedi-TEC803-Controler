@@ -4,15 +4,16 @@ TEC803 RGB Studio: painel de iluminação do teclado Keedi TEC803, para Windows.
 Autor: Eric Yuji Ikeda
 Copyright (c) 2026 Eric Yuji Ikeda
 
-    python3.12 -m pip install hidapi
+    python3.12 -m pip install hidapi pillow
     python3.12 main.py
+    python3.12 main.py --minimizado
 
-Este arquivo conversa com o teclado (USB 1A2C:95FF) e guarda os perfis. A
-tela fica em interface.html e abre numa janela do Edge ou do Chrome. Tudo roda
-neste computador: o servidor só aceita conexões locais com a chave da sessão.
-Fechar a janela encerra o programa.
+main.py       conversa com o teclado (USB 1A2C:95FF) e guarda os perfis
+interface.py  janela do programa, em tkinter
+teclado3d.py  teclado em 3D e prévia dos efeitos
 
-Os perfis ficam em perfis_tec803.json, na mesma pasta.
+Os perfis ficam em perfis_tec803.json, na mesma pasta. Fechar a janela encerra
+as trocas automáticas.
 
 Comando usado (feature report 7, canal FF01):
     07 FF FF <efeito> <brilho> <velocidade> 00 00
@@ -28,18 +29,14 @@ import ctypes
 import json
 import os
 import re
-import secrets
-import subprocess
 import sys
 import threading
 import time
-import webbrowser
 from dataclasses import asdict, dataclass, replace
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 TITULO = "TEC803 RGB Studio"
-VERSAO = "2.0.0"
+VERSAO = "2.1.0"
 
 VID, PID = 0x1A2C, 0x95FF
 PAGINA, USO = 0xFF01, 0x0001
@@ -69,14 +66,11 @@ INTERVALO_ENVIO = 1.0   # mínimo entre dois comandos, em segundos
 ESPERA_ERRO = 5.0       # antes de tentar de novo sem teclado
 TEMPO_EM_FOCO = 2.0     # tempo em um programa antes de trocar o perfil
 CONFERIR_CABO = 5.0     # de quanto em quanto tempo ver se está conectado
-SEM_JANELA = 6.0        # encerra depois deste tempo com a janela fechada
 
 MINUTOS = (5, 10, 15, 30, 60)  # opções do rodízio de efeitos
 
 PADRAO = "padrao"
-PASTA = Path(__file__).resolve().parent
-ARQUIVO = PASTA / "perfis_tec803.json"
-PAGINA_HTML = PASTA / "interface.html"
+ARQUIVO = Path(__file__).resolve().with_name("perfis_tec803.json")
 
 
 # ---------------------------------------------------------------- dados
@@ -311,8 +305,6 @@ class Windows:
 
     def _programa(self, janela):
         """Nome do executável da janela, ou None se for o próprio painel."""
-        if self._titulo(janela).startswith(TITULO):
-            return None
         pid = self._w.DWORD()
         self._u.GetWindowThreadProcessId(janela, ctypes.byref(pid))
         if not pid.value or pid.value == os.getpid():
@@ -352,7 +344,7 @@ class Windows:
 # -------------------------------------------------------------- estúdio
 
 class Estudio:
-    """Junta perfis, rodízio e teclado. A interface só fala com esta classe."""
+    """Junta perfis, rodízio e teclado. A janela só fala com esta classe."""
 
     def __init__(self, config, motor, sistema, presente=canais_do_teclado):
         self.config, self.motor, self.sistema = config, motor, sistema
@@ -366,8 +358,8 @@ class Estudio:
 
     def passo(self):
         programa = self.foco.confirmar(self.sistema.em_foco())
+        self._conferir_cabo()
         with self._trava:
-            self._conferir_cabo()
             if self.testando is not None:
                 luz = Luz(efeito=self.testando)
             else:
@@ -383,9 +375,11 @@ class Estudio:
         if agora < self._proxima_conferida:
             return
         self._proxima_conferida = agora + CONFERIR_CABO
-        self.conectado = bool(self._presente())
-        if not self.conectado:
-            self.motor.desconectar()
+        presente = bool(self._presente())  # pode demorar, fora da trava
+        with self._trava:
+            self.conectado = presente
+            if not presente:
+                self.motor.desconectar()
 
     def _luz_do_perfil(self):
         luz = self.config.perfis[self.ativo]
@@ -490,128 +484,24 @@ class Estudio:
             if p not in self.config.perfis]}
 
 
-# ------------------------------------------------------------- servidor
-
-class Servidor(ThreadingHTTPServer):
-    daemon_threads = True
-
-    def __init__(self, estudio):
-        super().__init__(("127.0.0.1", 0), Pedido)
-        self.estudio = estudio
-        self.chave = secrets.token_urlsafe(24)
-        self.janelas = 0
-        self.fechada_em = None
-        self.trava = threading.Lock()
-
-    @property
-    def endereco(self):
-        # O que vem depois de # não é enviado em pedidos nem fica em registros
-        return f"http://127.0.0.1:{self.server_port}/#{self.chave}"
-
-
-class Pedido(BaseHTTPRequestHandler):
-    def log_message(self, *_):
-        pass
-
-    def _responder(self, codigo, tipo, corpo):
-        self.send_response(codigo)
-        self.send_header("Content-Type", f"{tipo}; charset=utf-8")
-        self.send_header("Content-Length", str(len(corpo)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy",
-                         "default-src 'none'; script-src 'unsafe-inline'; "
-                         "style-src 'unsafe-inline'; connect-src 'self'; "
-                         "img-src data:; frame-ancestors 'none'")
-        self.end_headers()
-        self.wfile.write(corpo)
-
-    def _json(self, codigo, dados):
-        self._responder(codigo, "application/json",
-                        json.dumps(dados, ensure_ascii=False).encode())
-
-    def _permitido(self, chave):
-        """Recusa outros sites e programas que não tenham a chave."""
-        local = self.headers.get("Host") == (
-            f"127.0.0.1:{self.server.server_port}")
-        return local and secrets.compare_digest(
-            (chave or "").encode(), self.server.chave.encode())
-
-    def do_GET(self):
-        caminho, _, consulta = self.path.partition("?")
-        if caminho == "/":
-            try:
-                self._responder(200, "text/html", PAGINA_HTML.read_bytes())
-            except OSError:
-                self._responder(500, "text/plain",
-                                "Falta o arquivo interface.html.".encode())
-        elif caminho == "/eventos" and self._permitido(consulta):
-            self._transmitir()
-        else:
-            self._json(404, {"erro": "não encontrado"})
-
-    def _transmitir(self):
-        """Mantém a janela informada. O fim da conexão indica que fechou."""
-        servidor, ultimo = self.server, None
-        with servidor.trava:
-            servidor.janelas += 1
-        try:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            contador = 0
-            while True:
-                estado = servidor.estudio.estado()
-                falta = servidor.estudio.falta()
-                if estado != ultimo or contador % 40 == 0:
-                    ultimo = estado
-                    texto = json.dumps({**estado, "falta": falta},
-                                       ensure_ascii=False)
-                    self.wfile.write(f"data: {texto}\n\n".encode())
-                elif contador % 4 == 0:
-                    self.wfile.write(b": vivo\n\n")
-                self.wfile.flush()
-                contador += 1
-                time.sleep(0.25)
-        except OSError:
-            pass
-        finally:
-            with servidor.trava:
-                servidor.janelas -= 1
-                servidor.fechada_em = time.monotonic()
-            self.close_connection = True
-
-    def do_POST(self):
-        if self.path != "/acao" or not self._permitido(
-                self.headers.get("X-Chave")):
-            self._json(403, {"erro": "não permitido"})
-            return
-        try:
-            tamanho = int(self.headers.get("Content-Length", 0))
-            if not 0 < tamanho <= 4096:
-                raise ValueError("pedido inválido")
-            pedido = json.loads(self.rfile.read(tamanho))
-            self._json(200, self.server.estudio.executar(pedido))
-        except (ValueError, TypeError) as erro:
-            self._json(400, {"erro": str(erro)})
-
-
 # ------------------------------------------------------------- programa
 
-def abrir_janela(endereco):
-    """Abre como janela de aplicativo. Sem Edge ou Chrome, usa o navegador."""
-    pastas = [os.environ.get(nome) for nome in
-              ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")]
-    for relativo in (r"Microsoft\Edge\Application\msedge.exe",
-                     r"Google\Chrome\Application\chrome.exe"):
-        for pasta in filter(None, pastas):
-            programa = Path(pasta) / relativo
-            if programa.exists():
-                subprocess.Popen([str(programa), f"--app={endereco}",
-                                  "--window-size=1440,900"])
-                return
-    webbrowser.open(endereco)
+class Trabalho(threading.Thread):
+    """Mantém o teclado atualizado sem travar a janela."""
+
+    def __init__(self, estudio):
+        super().__init__(daemon=True)
+        self.estudio = estudio
+        self._fim = threading.Event()
+
+    def run(self):
+        while not self._fim.wait(0.25):
+            self.estudio.passo()
+        self.estudio.motor.fechar()
+
+    def encerrar(self):
+        self._fim.set()
+        self.join(timeout=3)
 
 
 def avisar(texto):
@@ -619,45 +509,35 @@ def avisar(texto):
     ctypes.windll.user32.MessageBoxW(None, texto, TITULO, 0x30)
 
 
-def rodar(estudio, abrir=abrir_janela):
-    servidor = Servidor(estudio)
-    threading.Thread(target=servidor.serve_forever, daemon=True).start()
-    abrir(servidor.endereco)
-    print(f"{TITULO} aberto. Feche a janela para encerrar.")
-    try:
-        while True:
-            estudio.passo()
-            with servidor.trava:
-                fechou = (servidor.janelas == 0 and servidor.fechada_em
-                          and time.monotonic() - servidor.fechada_em
-                          > SEM_JANELA)
-            if fechou:
-                break
-            time.sleep(0.25)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        estudio.motor.fechar()
-        servidor.shutdown()
-
-
 def main():
     if sys.platform != "win32":
         sys.exit("Este painel funciona só no Windows.")
     try:
         import hid  # noqa: F401
+        from PIL import ImageTk  # noqa: F401
     except ImportError:
-        avisar("Falta a biblioteca. No terminal, rode:\n\n"
-               "python3.12 -m pip install hidapi")
+        avisar("Falta uma biblioteca. No terminal, rode:\n\n"
+               "python3.12 -m pip install hidapi pillow")
         return
-    if not PAGINA_HTML.exists():
-        avisar("Falta o arquivo interface.html na pasta do programa.")
-        return
+    from interface import Janela
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except (AttributeError, OSError):
+        pass
     sistema = Windows()
     if sistema.ja_aberto():
         avisar("O painel já está aberto. Procure na barra de tarefas.")
         return
-    rodar(Estudio(Config(), Motor(), sistema))
+    estudio = Estudio(Config(), Motor(), sistema)
+    trabalho = Trabalho(estudio)
+    trabalho.start()
+    janela = Janela(estudio)
+    if "--minimizado" in sys.argv[1:]:
+        janela.iconify()
+    try:
+        janela.mainloop()
+    finally:
+        trabalho.encerrar()
 
 
 if __name__ == "__main__":
