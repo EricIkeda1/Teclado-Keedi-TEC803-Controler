@@ -1,22 +1,18 @@
 """
-Painel de iluminação do teclado Keedi TEC803 (USB 1A2C:95FF), para Windows.
+TEC803 RGB Studio: painel de iluminação do teclado Keedi TEC803, para Windows.
 
 Autor: Eric Yuji Ikeda
 Copyright (c) 2026 Eric Yuji Ikeda
 
     python3.12 -m pip install hidapi
     python3.12 main.py
-    python3.12 main.py --minimizado
 
-Cada perfil guarda efeito, brilho e velocidade. Com a troca automática
-ligada, o perfil muda conforme o programa em primeiro plano. Os perfis ficam
-em perfis_tec803.json, na mesma pasta deste arquivo.
+Este arquivo conversa com o teclado (USB 1A2C:95FF) e guarda os perfis. A
+tela fica em interface.html e abre numa janela do Edge ou do Chrome. Tudo roda
+neste computador: o servidor só aceita conexões locais com a chave da sessão.
+Fechar a janela encerra o programa.
 
-Com o rodízio ligado, o efeito muda sozinho a cada 5 minutos (ou mais) e vale
-para todos os perfis, que continuam definindo brilho e velocidade.
-
-Use "Identificar efeitos" para dar nome a cada efeito e esconder os que não
-acendem.
+Os perfis ficam em perfis_tec803.json, na mesma pasta.
 
 Comando usado (feature report 7, canal FF01):
     07 FF FF <efeito> <brilho> <velocidade> 00 00
@@ -31,37 +27,56 @@ SEGURANÇA
 import ctypes
 import json
 import os
+import re
+import secrets
+import subprocess
 import sys
+import threading
 import time
-import tkinter as tk
+import webbrowser
 from dataclasses import asdict, dataclass, replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from tkinter import messagebox
+
+TITULO = "TEC803 RGB Studio"
+VERSAO = "2.0.0"
 
 VID, PID = 0x1A2C, 0x95FF
 PAGINA, USO = 0xFF01, 0x0001
 
-# Só estes três foram conferidos no TEC803. Os outros recebem nome no painel.
-EFEITOS = [f"Efeito {n}" for n in range(1, 21)]
-EFEITOS[0], EFEITOS[2], EFEITOS[4] = "Fixo", "Respiração", "Colorido"
-SUGESTOES = [
-    "Fixo", "Respiração", "Onda", "Ciclo de cores", "Acende ao digitar",
-    "Apaga ao digitar", "Ondas ao digitar", "Rotação", "Estrelas", "Chuva",
-    "Fogo", "Serpente",
-]
+# (nome, prévia na tela, já conferido num TEC803 real)
+# Os não conferidos são palpites. "Identificar efeitos" acerta cada um.
+EFEITOS = (
+    ("Estático", "fixo", True), ("Desenho gravado", "desenho", False),
+    ("Respiração", "respiracao", True), ("Rotação", "rotacao", False),
+    ("Onda (Rainbow)", "onda", True), ("Diagonal", "diagonal", False),
+    ("Brilho", "estrelas", False), ("Chuva", "chuva", False),
+    ("Reativo", "reativo", False), ("Reativo 2", "reativo", False),
+    ("Meteoro", "meteoro", False), ("Ripple", "ripple", False),
+    ("Ripple 2", "ripple", False), ("Fogo", "fogo", False),
+    ("Rotação 2", "rotacao", False), ("Serpente", "serpente", False),
+    ("Estrelas", "estrelas", False), ("Onda 2", "onda", False),
+    ("Diagonal 2", "diagonal", False), ("Senoide", "senoide", False),
+)
+PREVIAS = ("fixo", "respiracao", "onda", "ciclo", "rotacao", "diagonal",
+           "senoide", "estrelas", "chuva", "meteoro", "fogo", "serpente",
+           "reativo", "apaga", "ripple", "desenho")
+DESENHO = 1             # segundo efeito, pode ficar todo escuro
 NOME_MAX = 18
 BRILHO_MAX, VELOCIDADE_MAX = 5, 4
 
 INTERVALO_ENVIO = 1.0   # mínimo entre dois comandos, em segundos
 ESPERA_ERRO = 5.0       # antes de tentar de novo sem teclado
-ESPERA_AJUSTE = 0.4     # espera você terminar de mexer nos controles
 TEMPO_EM_FOCO = 2.0     # tempo em um programa antes de trocar o perfil
+CONFERIR_CABO = 5.0     # de quanto em quanto tempo ver se está conectado
+SEM_JANELA = 6.0        # encerra depois deste tempo com a janela fechada
 
 MINUTOS = (5, 10, 15, 30, 60)  # opções do rodízio de efeitos
-PERSONALIZADO = 1       # segundo efeito, pode ficar todo escuro
 
 PADRAO = "padrao"
-ARQUIVO = Path(__file__).resolve().with_name("perfis_tec803.json")
+PASTA = Path(__file__).resolve().parent
+ARQUIVO = PASTA / "perfis_tec803.json"
+PAGINA_HTML = PASTA / "interface.html"
 
 
 # ---------------------------------------------------------------- dados
@@ -85,6 +100,23 @@ class Luz:
                 self.velocidade, 0x00, 0x00]
 
 
+@dataclass(frozen=True)
+class Efeito:
+    nome: str
+    previa: str
+    conferido: bool = False
+    oculto: bool = False
+
+    def __post_init__(self):
+        if not isinstance(self.nome, str) or not (
+                0 < len(self.nome.strip()) <= NOME_MAX):
+            raise ValueError(f"o nome deve ter de 1 a {NOME_MAX} letras")
+        if self.previa not in PREVIAS:
+            raise ValueError("prévia desconhecida")
+        if type(self.conferido) is not bool or type(self.oculto) is not bool:
+            raise ValueError("efeito inválido")
+
+
 class Config:
     def __init__(self, arquivo=ARQUIVO):
         self.arquivo = Path(arquivo)
@@ -92,7 +124,7 @@ class Config:
         self.auto = self.rodizio = True
         self.minutos = MINUTOS[0]
         self.perfis = {PADRAO: Luz()}
-        self.nomes = list(EFEITOS)  # None = efeito escondido
+        self.efeitos = [Efeito(*dados) for dados in EFEITOS]
         if self.arquivo.exists():
             self._carregar()
 
@@ -104,14 +136,15 @@ class Config:
                 valores.pop("cor", None)  # campo de versões antigas
                 perfis[nome.lower()] = Luz(**valores)
             auto = bool(dados["auto"])
-            nomes = dados.get("nomes", EFEITOS)
             rodizio = bool(dados.get("rodizio", True))
             minutos = dados.get("minutos", MINUTOS[0])
             if minutos not in MINUTOS:
                 raise ValueError("intervalo do rodízio inválido")
-            if len(nomes) != len(EFEITOS) or not all(
-                    n is None or (isinstance(n, str) and n) for n in nomes):
-                raise ValueError("nomes de efeitos inválidos")
+            efeitos = self.efeitos
+            if "efeitos" in dados:
+                efeitos = [Efeito(**e) for e in dados["efeitos"]]
+                if len(efeitos) != len(EFEITOS):
+                    raise ValueError("lista de efeitos inválida")
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             copia = self.arquivo.with_suffix(".json.bak")
             try:
@@ -121,38 +154,24 @@ class Config:
             except OSError:
                 self.aviso = "Não consegui ler o arquivo de perfis."
             return
-        self.auto = auto
-        self.rodizio, self.minutos = rodizio, int(minutos)
-        self.nomes = list(nomes)
+        self.auto, self.rodizio, self.minutos = auto, rodizio, int(minutos)
+        self.efeitos = efeitos
         self.perfis = {PADRAO: Luz(), **perfis}
 
     def salvar(self):
         dados = {"auto": self.auto, "rodizio": self.rodizio,
-                 "minutos": self.minutos, "nomes": self.nomes,
-                 "perfis": {n: asdict(luz) for n, luz in self.perfis.items()}}
+                 "minutos": self.minutos,
+                 "perfis": {n: asdict(luz) for n, luz in self.perfis.items()},
+                 "efeitos": [asdict(e) for e in self.efeitos]}
         temporario = self.arquivo.with_suffix(".json.tmp")
         temporario.write_text(
             json.dumps(dados, ensure_ascii=False, indent=2), encoding="utf-8")
         temporario.replace(self.arquivo)
 
-    def nomear(self, efeito, nome):
-        """Dá nome a um efeito, ou o esconde com None. Evita repetidos."""
-        if nome is not None:
-            base = nome = " ".join(nome.split())[:NOME_MAX]
-            if not nome:
-                raise ValueError("nome vazio")
-            outros = {n for i, n in enumerate(self.nomes) if i != efeito}
-            numero = 2
-            while nome in outros:
-                nome = f"{base} {numero}"
-                numero += 1
-        self.nomes[efeito] = nome
-
     def efeitos_do_rodizio(self):
-        """Efeitos visíveis. O segundo só entra se você der nome a ele."""
-        sem_nome = (EFEITOS[PERSONALIZADO], "Personalizado")
-        return [i for i, nome in enumerate(self.nomes) if nome
-                and not (i == PERSONALIZADO and nome in sem_nome)]
+        """Efeitos visíveis. O desenho gravado só entra depois de conferido."""
+        return [i for i, e in enumerate(self.efeitos)
+                if not e.oculto and (i != DESENHO or e.conferido)]
 
     def perfil_de(self, programa):
         return programa if programa in self.perfis else PADRAO
@@ -160,10 +179,15 @@ class Config:
 
 # -------------------------------------------------------------- teclado
 
+def canais_do_teclado():
+    import hid
+    return {d["path"] for d in hid.enumerate(VID, PID)
+            if (d["usage_page"], d["usage"]) == (PAGINA, USO)}
+
+
 def abrir_teclado():
     import hid
-    canais = {d["path"] for d in hid.enumerate(VID, PID)
-              if (d["usage_page"], d["usage"]) == (PAGINA, USO)}
+    canais = canais_do_teclado()
     if not canais:
         raise OSError("teclado não encontrado, confira o cabo")
     if len(canais) > 1:
@@ -183,10 +207,8 @@ class Motor:
         self.desejado = self.atual = None
         self.erro = None
 
-    def pedir(self, luz, atraso=0.0):
-        if luz != self.desejado:
-            self.desejado = luz
-            self._proximo = max(self._proximo, self._relogio() + atraso)
+    def pedir(self, luz):
+        self.desejado = luz
 
     def passo(self):
         agora = self._relogio()
@@ -205,6 +227,11 @@ class Motor:
             return
         self.atual, self.erro = self.desejado, None
         self._proximo = agora + INTERVALO_ENVIO
+
+    def desconectar(self):
+        """Esquece o estado enviado, para reenviar quando o cabo voltar."""
+        self.fechar()
+        self.atual = None
 
     def fechar(self):
         if self._dispositivo is not None:
@@ -277,7 +304,15 @@ class Windows:
         self._trava = self._k.CreateMutexW(None, False, "PainelTEC803")
         return ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
 
+    def _titulo(self, janela):
+        texto = ctypes.create_unicode_buffer(256)
+        self._u.GetWindowTextW(janela, texto, 256)
+        return texto.value
+
     def _programa(self, janela):
+        """Nome do executável da janela, ou None se for o próprio painel."""
+        if self._titulo(janela).startswith(TITULO):
+            return None
         pid = self._w.DWORD()
         self._u.GetWindowThreadProcessId(janela, ctypes.byref(pid))
         if not pid.value or pid.value == os.getpid():
@@ -304,421 +339,325 @@ class Windows:
 
         def visitar(janela, _):
             if self._u.IsWindowVisible(janela):
-                titulo = ctypes.create_unicode_buffer(256)
-                self._u.GetWindowTextW(janela, titulo, 256)
-                programa = self._programa(janela) if titulo.value else None
+                titulo = self._titulo(janela)
+                programa = self._programa(janela) if titulo else None
                 if programa:
-                    achados.setdefault(programa, titulo.value)
+                    achados.setdefault(programa, titulo)
             return True
 
         self._u.EnumWindows(self._retorno(visitar), 0)
         return achados
 
 
-# --------------------------------------------------------------- janela
+# -------------------------------------------------------------- estúdio
 
-FUNDO, PAINEL, BOTAO = "#111412", "#1a1f1c", "#262d29"
-TEXTO, FRACO, DESTAQUE = "#e8eeea", "#93a099", "#3ddc84"
-FONTE = ("Segoe UI", 10)
+class Estudio:
+    """Junta perfis, rodízio e teclado. A interface só fala com esta classe."""
 
-
-class Janela(tk.Tk):
-    def __init__(self, config, motor, sistema):
-        super().__init__()
-        self.config_app, self.motor, self.sistema = config, motor, sistema
+    def __init__(self, config, motor, sistema, presente=canais_do_teclado):
+        self.config, self.motor, self.sistema = config, motor, sistema
+        self._presente = presente
+        self._trava = threading.RLock()
         self.foco, self.rodizio = Foco(), Rodizio()
-        self.selecionado = self.ativo = PADRAO
-        self._preenchendo = self._identificando = False
-        self._mensagem = config.aviso
-
-        self.title("Painel TEC803")
-        self.configure(bg=FUNDO, padx=16, pady=14)
-        self.resizable(False, False)
-        self.option_add("*Font", FONTE)
-        self._montar()
         self.rodizio.mostrar(config.perfis[PADRAO].efeito)
-        self._listar()
-        self._mostrar()
-        self.protocol("WM_DELETE_WINDOW", self._sair)
-        self._aplicar()
-        self._ciclo()
+        self.ativo = PADRAO
+        self.testando = None  # efeito mostrado em "Identificar efeitos"
+        self.conectado, self._proxima_conferida = False, 0.0
 
-    # montagem
-
-    def _rotulo(self, pai, texto, **extras):
-        opcoes = {"bg": pai["bg"], "fg": FRACO, "anchor": "w", **extras}
-        return tk.Label(pai, text=texto, **opcoes)
-
-    def _botao(self, pai, texto, comando, **extras):
-        return tk.Button(pai, text=texto, command=comando, bg=BOTAO, fg=TEXTO,
-                         activebackground=DESTAQUE, activeforeground=FUNDO,
-                         relief="flat", bd=0, padx=10, pady=7,
-                         highlightthickness=0, **extras)
-
-    def _escala(self, pai, linha, texto, maximo):
-        self._rotulo(pai, texto).grid(row=linha, column=0, sticky="w",
-                                      padx=(0, 12), pady=4)
-        valor = tk.IntVar(self)
-        escala = tk.Scale(pai, from_=0, to=maximo, orient="horizontal",
-                          variable=valor, command=lambda _: self._mudou(),
-                          bg=DESTAQUE, activebackground=TEXTO, bd=0,
-                          troughcolor=BOTAO, highlightthickness=0,
-                          sliderrelief="flat", showvalue=False)
-        escala.grid(row=linha, column=1, sticky="ew", pady=6)
-        self._rotulo(pai, "", textvariable=valor, fg=TEXTO, width=3,
-                     anchor="e").grid(row=linha, column=2, sticky="e")
-        return escala
-
-    def _montar(self):
-        esquerda = tk.Frame(self, bg=PAINEL, padx=12, pady=12)
-        esquerda.grid(row=0, column=0, sticky="ns", padx=(0, 12))
-        direita = tk.Frame(self, bg=PAINEL, padx=12, pady=12)
-        direita.grid(row=0, column=1, sticky="nsew")
-
-        self._rotulo(esquerda, "Perfis").pack(fill="x")
-        self.lista = tk.Listbox(
-            esquerda, width=24, height=14, bg=BOTAO, fg=TEXTO, bd=0,
-            selectbackground=DESTAQUE, selectforeground=FUNDO,
-            highlightthickness=0, activestyle="none", exportselection=False)
-        self.lista.pack(fill="both", expand=True, pady=(6, 8))
-        self.lista.bind("<<ListboxSelect>>", self._escolheu_perfil)
-        self._botao(esquerda, "Identificar efeitos",
-                    self._identificar).pack(fill="x", pady=(0, 6))
-        self._botao(esquerda, "Adicionar programa",
-                    self._adicionar).pack(fill="x", pady=(0, 6))
-        self.remover = self._botao(esquerda, "Remover perfil", self._remover)
-        self.remover.pack(fill="x")
-
-        self._rotulo(direita, "Efeito").grid(row=0, column=0, columnspan=3,
-                                             sticky="w")
-        self.grade = tk.Frame(direita, bg=PAINEL)
-        self.grade.grid(row=1, column=0, columnspan=3, pady=(6, 12))
-        self._montar_grade()
-
-        direita.columnconfigure(1, weight=1)
-        self.brilho = self._escala(direita, 2, "Brilho", BRILHO_MAX)
-        self.velocidade = self._escala(direita, 3, "Velocidade",
-                                       VELOCIDADE_MAX)
-
-        self.auto = tk.BooleanVar(value=self.config_app.auto)
-        tk.Checkbutton(
-            direita, text="Trocar de perfil conforme o programa aberto",
-            variable=self.auto, command=self._mudou_auto, bg=PAINEL, fg=TEXTO,
-            selectcolor=BOTAO, activebackground=PAINEL, activeforeground=TEXTO,
-            highlightthickness=0,
-        ).grid(row=5, column=0, columnspan=3, sticky="w", pady=(12, 0))
-
-        linha = tk.Frame(direita, bg=PAINEL)
-        linha.grid(row=6, column=0, columnspan=3, sticky="w", pady=(4, 0))
-        self.trocar = tk.BooleanVar(value=self.config_app.rodizio)
-        self.minutos = tk.StringVar(value=str(self.config_app.minutos))
-        tk.Checkbutton(
-            linha, text="Trocar de efeito sozinho a cada",
-            variable=self.trocar, command=self._mudou_rodizio, bg=PAINEL,
-            fg=TEXTO, selectcolor=BOTAO, activebackground=PAINEL,
-            activeforeground=TEXTO, highlightthickness=0).pack(side="left")
-        opcoes = tk.OptionMenu(linha, self.minutos, *map(str, MINUTOS),
-                               command=lambda _: self._mudou_rodizio())
-        opcoes.configure(bg=BOTAO, fg=TEXTO, activebackground=DESTAQUE,
-                         activeforeground=FUNDO, relief="flat", bd=0,
-                         highlightthickness=0)
-        opcoes["menu"].configure(bg=BOTAO, fg=TEXTO,
-                                 activebackground=DESTAQUE,
-                                 activeforeground=FUNDO)
-        opcoes.pack(side="left", padx=6)
-        self._rotulo(linha, "minutos", fg=TEXTO).pack(side="left")
-
-        self.situacao = self._rotulo(self, "")
-        self.situacao.grid(row=1, column=0, columnspan=2, sticky="ew",
-                           pady=(12, 0))
-
-    def _montar_grade(self):
-        for antigo in self.grade.winfo_children():
-            antigo.destroy()
-        self.botoes = {}
-        visiveis = [(i, n) for i, n in enumerate(self.config_app.nomes) if n]
-        for lugar, (numero, nome) in enumerate(visiveis):
-            botao = self._botao(self.grade, nome,
-                                lambda n=numero: self._mudou(efeito=n),
-                                width=17)
-            botao.grid(row=lugar // 4, column=lugar % 4, padx=3, pady=3)
-            self.botoes[numero] = botao
-
-    # perfis
-
-    def _nomes(self):
-        return [PADRAO] + sorted(n for n in self.config_app.perfis
-                                 if n != PADRAO)
-
-    @staticmethod
-    def _titulo(nome):
-        return "Padrão (todo o resto)" if nome == PADRAO else nome
-
-    def _listar(self):
-        self.lista.delete(0, "end")
-        for nome in self._nomes():
-            self.lista.insert("end", self._titulo(nome))
-        posicao = self._nomes().index(self.selecionado)
-        self.lista.selection_set(posicao)
-        self.lista.see(posicao)
-
-    def _mostrar(self):
-        luz = self.config_app.perfis[self.selecionado]
-        self._preenchendo = True
-        self.brilho.set(luz.brilho)
-        self.velocidade.set(luz.velocidade)
-        self.update_idletasks()  # os avisos das escalas chegam aqui
-        self._preenchendo = False
-        self._pintar(self.rodizio.efeito if self.config_app.rodizio
-                     else luz.efeito)
-        self.remover["state"] = ("disabled" if self.selecionado == PADRAO
-                                 else "normal")
-
-    def _aplicar(self, atraso=0.0):
-        """Pede ao teclado o perfil ativo, com o efeito do rodízio."""
-        luz = self.config_app.perfis[self.ativo]
-        if self.config_app.rodizio:
-            efeito = self.rodizio.atual(self.config_app.efeitos_do_rodizio(),
-                                        self.config_app.minutos)
-            if efeito is None:  # todos escondidos
-                self.rodizio.mostrar(luz.efeito)
+    def passo(self):
+        programa = self.foco.confirmar(self.sistema.em_foco())
+        with self._trava:
+            self._conferir_cabo()
+            if self.testando is not None:
+                luz = Luz(efeito=self.testando)
             else:
-                luz = replace(luz, efeito=efeito)
-            if luz.efeito != self._pintado:
-                self._pintar(luz.efeito)
-        self.motor.pedir(luz, atraso)
+                if self.config.auto and programa:
+                    self.ativo = self.config.perfil_de(programa)
+                luz = self._luz_do_perfil()
+            self.motor.pedir(luz)
+            if self.conectado:
+                self.motor.passo()
 
-    def _pintar(self, efeito):
-        self._pintado = efeito
-        for numero, botao in self.botoes.items():
-            escolhido = numero == efeito
-            botao.configure(bg=DESTAQUE if escolhido else BOTAO,
-                            fg=FUNDO if escolhido else TEXTO)
-
-    def _escolheu_perfil(self, _evento):
-        escolha = self.lista.curselection()
-        if escolha:
-            self._selecionar(self._nomes()[escolha[0]])
-
-    def _selecionar(self, nome):
-        self.selecionado = self.ativo = nome
-        self._mostrar()
-        self._aplicar(ESPERA_AJUSTE)
-
-    def _mudou(self, efeito=None):
-        if self._preenchendo:
+    def _conferir_cabo(self):
+        agora = time.monotonic()
+        if agora < self._proxima_conferida:
             return
-        antiga = self.config_app.perfis[self.selecionado]
-        luz = Luz(antiga.efeito if efeito is None else efeito,
-                  int(self.brilho.get()), int(self.velocidade.get()))
-        if efeito is None and luz == antiga:
-            return  # aviso atrasado da escala, nada mudou
-        if luz != antiga:
-            self.config_app.perfis[self.selecionado] = luz
-            self._salvar()
-        if efeito is not None:
-            self.rodizio.mostrar(efeito)  # recomeça a contagem
-            self._pintar(efeito)
-        self.ativo = self.selecionado
-        self._aplicar(ESPERA_AJUSTE)
+        self._proxima_conferida = agora + CONFERIR_CABO
+        self.conectado = bool(self._presente())
+        if not self.conectado:
+            self.motor.desconectar()
 
-    def _mudou_auto(self):
-        self.config_app.auto = self.auto.get()
-        self._salvar()
+    def _luz_do_perfil(self):
+        luz = self.config.perfis[self.ativo]
+        if self.config.rodizio:
+            efeito = self.rodizio.atual(self.config.efeitos_do_rodizio(),
+                                        self.config.minutos)
+            luz = replace(luz, efeito=efeito)
+        return luz
 
-    def _mudou_rodizio(self):
-        self.config_app.rodizio = self.trocar.get()
-        self.config_app.minutos = int(self.minutos.get())
-        self.rodizio.mostrar(self._pintado)
-        self._salvar()
-        self._mostrar()
-        self._aplicar(ESPERA_AJUSTE)
+    def estado(self):
+        with self._trava:
+            c, atual = self.config, self.motor.atual
+            return {
+                "versao": VERSAO, "conectado": self.conectado,
+                "erro": self.motor.erro if self.conectado else None,
+                "aviso": c.aviso, "ativo": self.ativo,
+                "no_teclado": asdict(atual) if atual else None,
+                "auto": c.auto, "rodizio": c.rodizio, "minutos": c.minutos,
+                "opcoes_minutos": MINUTOS, "testando": self.testando,
+                "perfis": {n: asdict(luz) for n, luz in c.perfis.items()},
+                "efeitos": [asdict(e) for e in c.efeitos],
+            }
+
+    def falta(self):
+        with self._trava:
+            return round(self.rodizio.falta(self.config.minutos))
+
+    # ações pedidas pela interface
+
+    def executar(self, pedido):
+        acoes = {"enviar": self._enviar, "testar": self._testar,
+                 "parar_teste": self._parar_teste, "efeito": self._efeito,
+                 "adicionar": self._adicionar, "remover": self._remover,
+                 "opcoes": self._opcoes, "programas": self._programas}
+        if not isinstance(pedido, dict) or pedido.get("acao") not in acoes:
+            raise ValueError("pedido desconhecido")
+        dados = {k: v for k, v in pedido.items() if k != "acao"}
+        with self._trava:
+            return acoes[pedido["acao"]](**dados) or {}
 
     def _salvar(self):
         try:
-            self.config_app.salvar()
-            self._mensagem = None
+            self.config.salvar()
+            self.config.aviso = None
         except OSError as erro:
-            self._mensagem = f"Não consegui salvar os perfis: {erro}"
+            self.config.aviso = f"Não consegui salvar os perfis: {erro}"
 
-    def _remover(self):
-        if self.selecionado == PADRAO:
-            return
-        del self.config_app.perfis[self.selecionado]
+    def _enviar(self, perfil, efeito, brilho, velocidade):
+        if perfil not in self.config.perfis:
+            raise ValueError("esse perfil não existe mais")
+        self.config.perfis[perfil] = Luz(efeito, brilho, velocidade)
+        self.ativo, self.testando = perfil, None
+        self.rodizio.mostrar(efeito)
         self._salvar()
-        self._selecionar(PADRAO)
-        self._listar()
 
-    def _adicionar(self):
-        abertos = {p: t for p, t in sorted(self.sistema.abertos().items())
-                   if p not in self.config_app.perfis}
-        if not abertos:
-            messagebox.showinfo("Adicionar programa",
-                                "Abra o programa ou jogo primeiro e tente "
-                                "de novo.", parent=self)
-            return
-        dialogo = tk.Toplevel(self, bg=PAINEL, padx=14, pady=14)
-        dialogo.title("Adicionar programa")
-        dialogo.transient(self)
-        self._rotulo(dialogo, "Escolha um programa aberto").pack(fill="x")
-        lista = tk.Listbox(dialogo, width=60, height=12, bg=BOTAO, fg=TEXTO,
-                           bd=0, selectbackground=DESTAQUE,
-                           selectforeground=FUNDO, highlightthickness=0)
-        for programa, titulo in abertos.items():
-            lista.insert("end", f"{programa}  |  {titulo[:60]}")
-        lista.pack(pady=8)
+    def _testar(self, efeito):
+        self.testando = Luz(efeito=efeito).efeito
 
-        def confirmar(_evento=None):
-            escolha = lista.curselection()
-            if not escolha:
-                return
-            nome = list(abertos)[escolha[0]]
-            self.config_app.perfis[nome] = self.config_app.perfis[PADRAO]
-            self._salvar()
-            dialogo.destroy()
-            self._selecionar(nome)
-            self._listar()
+    def _parar_teste(self):
+        self.testando = None
+        if self.config.efeitos[self.rodizio.efeito].oculto:
+            visiveis = self.config.efeitos_do_rodizio()
+            if visiveis:
+                self.rodizio.mostrar(visiveis[0])
 
-        lista.bind("<Double-Button-1>", confirmar)
-        self._botao(dialogo, "Adicionar", confirmar).pack(anchor="e")
-        dialogo.grab_set()
+    def _efeito(self, numero, nome, previa, oculto):
+        Luz(efeito=numero)  # valida o número
+        self.config.efeitos[numero] = Efeito(
+            " ".join(str(nome).split()), previa, True, oculto)
+        self._salvar()
 
-    def _identificar(self):
-        """Mostra os efeitos um a um para dar nome ou esconder."""
-        dialogo = tk.Toplevel(self, bg=PAINEL, padx=18, pady=16)
-        dialogo.title("Identificar efeitos")
-        dialogo.transient(self)
-        dialogo.resizable(False, False)
-        self._identificando = True
-        atual = tk.IntVar(dialogo, value=0)
-        titulo = self._rotulo(dialogo, "", fg=TEXTO,
-                              font=("Segoe UI", 13, "bold"))
-        titulo.pack(fill="x")
-        self._rotulo(dialogo, "Olhe o teclado por alguns segundos e digite "
-                     "algumas letras aqui.\nAlguns efeitos só acendem quando "
-                     "você aperta teclas.", justify="left").pack(
-                         fill="x", pady=(4, 6))
-        campo = {"bg": BOTAO, "fg": TEXTO, "insertbackground": TEXTO,
-                 "relief": "flat", "highlightthickness": 0}
-        teste = tk.Entry(dialogo, **campo)
-        teste.pack(fill="x", ipady=6)
-        self._rotulo(dialogo, "O que apareceu?").pack(fill="x", pady=(14, 4))
-        opcoes = tk.Frame(dialogo, bg=PAINEL)
-        opcoes.pack()
-        outro = tk.Frame(dialogo, bg=PAINEL)
-        outro.pack(fill="x", pady=(10, 0))
-        nome_livre = tk.Entry(outro, **campo)
+    def _adicionar(self, programa):
+        if not isinstance(programa, str) or not re.fullmatch(
+                r"[^\\/:*?\"<>|]{1,120}", programa):
+            raise ValueError("programa inválido")
+        self.config.perfis.setdefault(programa.lower(),
+                                      self.config.perfis[PADRAO])
+        self._salvar()
 
-        def mostrar():
-            numero = atual.get()
-            titulo.configure(text=f"Efeito {numero + 1} de {len(EFEITOS)}")
-            teste.delete(0, "end")
-            nome_livre.delete(0, "end")
-            teste.focus_set()
-            self.motor.pedir(Luz(efeito=numero))
+    def _remover(self, perfil):
+        if perfil == PADRAO:
+            raise ValueError("o perfil Padrão não pode ser removido")
+        self.config.perfis.pop(perfil, None)
+        if self.ativo == perfil:
+            self.ativo = PADRAO
+        self._salvar()
 
-        def avancar(passo):
-            numero = atual.get() + passo
-            if numero >= len(EFEITOS):
-                fechar()
-            elif numero >= 0:
-                atual.set(numero)
-                mostrar()
+    def _opcoes(self, auto, rodizio, minutos):
+        if (type(auto) is not bool or type(rodizio) is not bool
+                or minutos not in MINUTOS):
+            raise ValueError("opção inválida")
+        if rodizio and not self.config.rodizio:
+            self.rodizio.mostrar(self.config.perfis[self.ativo].efeito)
+        self.config.auto, self.config.rodizio = auto, rodizio
+        self.config.minutos = minutos
+        self._salvar()
 
-        def responder(nome):
-            self.config_app.nomear(atual.get(), nome)
-            self._salvar()
-            avancar(1)
+    def _programas(self):
+        return {"programas": [
+            {"programa": p, "titulo": t}
+            for p, t in sorted(self.sistema.abertos().items())
+            if p not in self.config.perfis]}
 
-        def responder_livre(_evento=None):
-            if nome_livre.get().strip():
-                responder(nome_livre.get())
 
-        def fechar():
-            self._identificando = False
-            dialogo.destroy()
-            if self.config_app.nomes[self.rodizio.efeito] is None:
-                self.rodizio.efeito = None  # foi escondido, passa adiante
-            self._montar_grade()
-            self._selecionar(self.selecionado)
+# ------------------------------------------------------------- servidor
 
-        for lugar, nome in enumerate(SUGESTOES):
-            self._botao(opcoes, nome, lambda n=nome: responder(n),
-                        width=17).grid(row=lugar // 3, column=lugar % 3,
-                                       padx=3, pady=3)
-        self._rotulo(outro, "Outro nome").pack(side="left", padx=(3, 8))
-        nome_livre.pack(side="left", fill="x", expand=True, ipady=6)
-        nome_livre.bind("<Return>", responder_livre)
-        self._botao(outro, "Usar", responder_livre).pack(side="left",
-                                                         padx=(8, 3))
-        rodape = tk.Frame(dialogo, bg=PAINEL)
-        rodape.pack(fill="x", pady=(14, 0))
-        self._botao(rodape, "Não apareceu nada (esconder)",
-                    lambda: responder(None)).pack(side="left", padx=3)
-        self._botao(rodape, "Pular",
-                    lambda: avancar(1)).pack(side="right", padx=3)
-        self._botao(rodape, "Voltar",
-                    lambda: avancar(-1)).pack(side="right", padx=3)
-        dialogo.protocol("WM_DELETE_WINDOW", fechar)
-        dialogo.grab_set()
-        mostrar()
+class Servidor(ThreadingHTTPServer):
+    daemon_threads = True
 
-    # funcionamento
+    def __init__(self, estudio):
+        super().__init__(("127.0.0.1", 0), Pedido)
+        self.estudio = estudio
+        self.chave = secrets.token_urlsafe(24)
+        self.janelas = 0
+        self.fechada_em = None
+        self.trava = threading.Lock()
 
-    def _ciclo(self):
-        programa = self.foco.confirmar(self.sistema.em_foco())
-        if not self._identificando:
-            if self.config_app.auto and programa:
-                self.ativo = self.config_app.perfil_de(programa)
-            self._aplicar()
-        self.motor.passo()
-        if self.motor.erro:
-            texto, cor = f"Erro: {self.motor.erro}", "#ff8a7a"
-        elif self._mensagem:
-            texto, cor = self._mensagem, "#ffd27a"
-        elif self._identificando:
-            texto, cor = "Identificando efeitos", FRACO
+    @property
+    def endereco(self):
+        # O que vem depois de # não é enviado em pedidos nem fica em registros
+        return f"http://127.0.0.1:{self.server_port}/#{self.chave}"
+
+
+class Pedido(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def _responder(self, codigo, tipo, corpo):
+        self.send_response(codigo)
+        self.send_header("Content-Type", f"{tipo}; charset=utf-8")
+        self.send_header("Content-Length", str(len(corpo)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; script-src 'unsafe-inline'; "
+                         "style-src 'unsafe-inline'; connect-src 'self'; "
+                         "img-src data:; frame-ancestors 'none'")
+        self.end_headers()
+        self.wfile.write(corpo)
+
+    def _json(self, codigo, dados):
+        self._responder(codigo, "application/json",
+                        json.dumps(dados, ensure_ascii=False).encode())
+
+    def _permitido(self, chave):
+        """Recusa outros sites e programas que não tenham a chave."""
+        local = self.headers.get("Host") == (
+            f"127.0.0.1:{self.server.server_port}")
+        return local and secrets.compare_digest(
+            (chave or "").encode(), self.server.chave.encode())
+
+    def do_GET(self):
+        caminho, _, consulta = self.path.partition("?")
+        if caminho == "/":
+            try:
+                self._responder(200, "text/html", PAGINA_HTML.read_bytes())
+            except OSError:
+                self._responder(500, "text/plain",
+                                "Falta o arquivo interface.html.".encode())
+        elif caminho == "/eventos" and self._permitido(consulta):
+            self._transmitir()
         else:
-            texto, cor = f"Perfil ativo: {self._titulo(self.ativo)}", FRACO
-            if self.config_app.rodizio:
-                minutos, segundos = divmod(
-                    int(self.rodizio.falta(self.config_app.minutos)), 60)
-                texto += f"   |   Próximo efeito em {minutos}:{segundos:02}"
-        self.situacao.configure(text=texto, fg=cor)
-        self.after(250, self._ciclo)
+            self._json(404, {"erro": "não encontrado"})
 
-    def _sair(self):
-        self.motor.fechar()
-        self.destroy()
+    def _transmitir(self):
+        """Mantém a janela informada. O fim da conexão indica que fechou."""
+        servidor, ultimo = self.server, None
+        with servidor.trava:
+            servidor.janelas += 1
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            contador = 0
+            while True:
+                estado = servidor.estudio.estado()
+                falta = servidor.estudio.falta()
+                if estado != ultimo or contador % 40 == 0:
+                    ultimo = estado
+                    texto = json.dumps({**estado, "falta": falta},
+                                       ensure_ascii=False)
+                    self.wfile.write(f"data: {texto}\n\n".encode())
+                elif contador % 4 == 0:
+                    self.wfile.write(b": vivo\n\n")
+                self.wfile.flush()
+                contador += 1
+                time.sleep(0.25)
+        except OSError:
+            pass
+        finally:
+            with servidor.trava:
+                servidor.janelas -= 1
+                servidor.fechada_em = time.monotonic()
+            self.close_connection = True
+
+    def do_POST(self):
+        if self.path != "/acao" or not self._permitido(
+                self.headers.get("X-Chave")):
+            self._json(403, {"erro": "não permitido"})
+            return
+        try:
+            tamanho = int(self.headers.get("Content-Length", 0))
+            if not 0 < tamanho <= 4096:
+                raise ValueError("pedido inválido")
+            pedido = json.loads(self.rfile.read(tamanho))
+            self._json(200, self.server.estudio.executar(pedido))
+        except (ValueError, TypeError) as erro:
+            self._json(400, {"erro": str(erro)})
+
+
+# ------------------------------------------------------------- programa
+
+def abrir_janela(endereco):
+    """Abre como janela de aplicativo. Sem Edge ou Chrome, usa o navegador."""
+    pastas = [os.environ.get(nome) for nome in
+              ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")]
+    for relativo in (r"Microsoft\Edge\Application\msedge.exe",
+                     r"Google\Chrome\Application\chrome.exe"):
+        for pasta in filter(None, pastas):
+            programa = Path(pasta) / relativo
+            if programa.exists():
+                subprocess.Popen([str(programa), f"--app={endereco}",
+                                  "--window-size=1440,900"])
+                return
+    webbrowser.open(endereco)
+
+
+def avisar(texto):
+    print(texto)
+    ctypes.windll.user32.MessageBoxW(None, texto, TITULO, 0x30)
+
+
+def rodar(estudio, abrir=abrir_janela):
+    servidor = Servidor(estudio)
+    threading.Thread(target=servidor.serve_forever, daemon=True).start()
+    abrir(servidor.endereco)
+    print(f"{TITULO} aberto. Feche a janela para encerrar.")
+    try:
+        while True:
+            estudio.passo()
+            with servidor.trava:
+                fechou = (servidor.janelas == 0 and servidor.fechada_em
+                          and time.monotonic() - servidor.fechada_em
+                          > SEM_JANELA)
+            if fechou:
+                break
+            time.sleep(0.25)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        estudio.motor.fechar()
+        servidor.shutdown()
 
 
 def main():
     if sys.platform != "win32":
         sys.exit("Este painel funciona só no Windows.")
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except (AttributeError, OSError):
-        pass
-    sistema = Windows()
-    problema = None
-    if sistema.ja_aberto():
-        problema = "O painel já está aberto. Procure na barra de tarefas."
-    else:
-        try:
-            import hid  # noqa: F401
-        except ImportError:
-            problema = ("Falta a biblioteca. No terminal, rode:\n\n"
-                        "python3.12 -m pip install hidapi")
-    if problema:
-        raiz = tk.Tk()
-        raiz.withdraw()
-        messagebox.showwarning("Painel TEC803", problema)
-        raiz.destroy()
+        import hid  # noqa: F401
+    except ImportError:
+        avisar("Falta a biblioteca. No terminal, rode:\n\n"
+               "python3.12 -m pip install hidapi")
         return
-    janela = Janela(Config(), Motor(), sistema)
-    if "--minimizado" in sys.argv[1:]:
-        janela.iconify()
-    janela.mainloop()
+    if not PAGINA_HTML.exists():
+        avisar("Falta o arquivo interface.html na pasta do programa.")
+        return
+    sistema = Windows()
+    if sistema.ja_aberto():
+        avisar("O painel já está aberto. Procure na barra de tarefas.")
+        return
+    rodar(Estudio(Config(), Motor(), sistema))
 
 
 if __name__ == "__main__":
